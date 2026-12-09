@@ -3607,7 +3607,7 @@ function migrateState(){
     const flax = ingId(['Flax screenings','Flax']);
     const presets = [
       {name:'Step 2a', items:[[silage,45],[hay,31],[ddgs,15],[corn,5],[flax,4]]},
-      {name:'Step 2b', items:[[silage,45],[hay,22],[ddgs,15],[flax,8],[corn,10]]}
+      {name:'Step 2b', items:[[silage,45],[hay,22],[ddgs,15],[corn,10],[flax,8]]}
     ];
     presets.forEach(p=>{
       if(state.rations.some(r=>(r.name||'').trim().toLowerCase()===p.name.toLowerCase())) return;
@@ -3615,6 +3615,32 @@ function migrateState(){
         items:p.items.map(([ingredientId,pctAsFed])=>({ingredientId, pctAsFed}))});
     });
     state.step2RationsAdded = true;
+  }
+  // Dec 2026, one time per phone, fixes to the Step 2 rations as first
+  // shipped: (1) Step 2b loads corn before flax -- swapped only if flax sits
+  // right before corn, so a ration someone already reordered is left alone;
+  // (2) both get the same fixed R1800 line as Starter (copied from this
+  // phone's Starter, else 0.2 lb/hd), added only if they have no R1800 yet.
+  if(!state.step2FixesApplied){
+    const nm = it=>((state.ingredients.find(i=>i.id===it.ingredientId)||{}).name||'').trim().toLowerCase();
+    const byName = n=>state.rations.find(r=>(r.name||'').trim().toLowerCase()===n);
+    const r2b = byName('step 2b');
+    if(r2b){
+      const fi = r2b.items.findIndex(it=>/flax/.test(nm(it)));
+      if(fi>=0 && r2b.items[fi+1] && nm(r2b.items[fi+1])==='corn'){
+        [r2b.items[fi], r2b.items[fi+1]] = [r2b.items[fi+1], r2b.items[fi]];
+      }
+    }
+    const starter = byName('starter');
+    const starterMin = starter && (starter.items||[]).find(it=>nm(it)==='r1800' && it.mode==='lbHd');
+    let r1800Id = starterMin ? starterMin.ingredientId : (state.ingredients.find(i=>(i.name||'').trim().toLowerCase()==='r1800')||{}).id;
+    if(!r1800Id){ const ing={id:uid(), name:'R1800', dmPct:99}; state.ingredients.push(ing); r1800Id=ing.id; }
+    const lbPerHead = starterMin ? Number(starterMin.lbPerHead)||0.2 : 0.2;
+    ['step 2a','step 2b'].forEach(n=>{
+      const r = byName(n);
+      if(r && !r.items.some(it=>nm(it)==='r1800')) r.items.push({ingredientId:r1800Id, mode:'lbHd', lbPerHead});
+    });
+    state.step2FixesApplied = true;
   }
   // Nov 2026, one time per phone: R1800 is 99% DM. Only replaces the old
   // 90% placeholder -- a value someone already corrected is left alone.
