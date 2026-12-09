@@ -2974,7 +2974,7 @@ function renderRations(){
           <div style="font-weight:700">${escapeHtml(r.name)}</div>
           <div class="muted">${r.items.length} ingredients &middot; ${fmt(r.referenceTotalAsFed||0)} lb as-fed/hd/day reference &middot; ~${fmt(dmFrac*100)}% DM overall</div>
           <ul style="margin:8px 0 0 18px;padding:0;font-size:13px;color:var(--sub)">
-            ${r.items.map(it=>`<li>${escapeHtml(ingredientName(it.ingredientId))}: ${isFixedItem(it)?`${(Math.round((Number(it.lbPerHead)||0)*100)/100).toLocaleString()} lb/hd (fixed)`:`${fmt(it.pctAsFed)}% as-fed`}</li>`).join('')}
+            ${r.items.map(it=>`<li>${escapeHtml(ingredientName(it.ingredientId))}: ${isFixedItem(it)?`${(Math.round((Number(it.lbPerHead)||0)*1000)/1000).toLocaleString()} lb/hd (fixed)`:`${fmt(it.pctAsFed)}% as-fed`}</li>`).join('')}
           </ul>
           <div class="row" style="margin-top:10px;gap:6px">
             <button class="btn secondary small" data-editration="${r.id}">Edit</button>
@@ -3642,7 +3642,7 @@ function migrateState(){
     });
     state.step2FixesApplied = true;
   }
-  // Dec 2026, one time per phone: 3 oz/hd/day (0.1875 lb) Redmond
+  // Dec 2026, one time per phone: 2 oz/hd/day (0.125 lb) Redmond
   // Conditioner as a fixed line on Step 2a and 2b. DM% is the generic
   // 100% fallback -- correct it in Settings if needed. Skipped on a ration
   // that already has a Redmond line.
@@ -3652,9 +3652,21 @@ function migrateState(){
     if(!ing){ ing = {id:uid(), name:'Redmond Conditioner', dmPct:guessDmPct('Redmond Conditioner')}; state.ingredients.push(ing); }
     ['step 2a','step 2b'].forEach(n=>{
       const r = state.rations.find(r=>(r.name||'').trim().toLowerCase()===n);
-      if(r && !r.items.some(it=>/^redmond/.test(nm(it)))) r.items.push({ingredientId:ing.id, mode:'lbHd', lbPerHead:0.1875});
+      if(r && !r.items.some(it=>/^redmond/.test(nm(it)))) r.items.push({ingredientId:ing.id, mode:'lbHd', lbPerHead:0.125});
     });
     state.redmondAdded = true;
+  }
+  // Dec 2026, one time per phone: Redmond briefly shipped at 3 oz (0.1875
+  // lb); corrected to 2 oz (0.125 lb). Only an untouched 0.1875 is changed.
+  if(!state.redmond2ozFixed){
+    ['step 2a','step 2b'].forEach(n=>{
+      const r = state.rations.find(r=>(r.name||'').trim().toLowerCase()===n);
+      (r ? r.items : []).forEach(it=>{
+        const ing = state.ingredients.find(i=>i.id===it.ingredientId);
+        if(ing && /^redmond/i.test((ing.name||'').trim()) && Number(it.lbPerHead)===0.1875) it.lbPerHead = 0.125;
+      });
+    });
+    state.redmond2ozFixed = true;
   }
   // Nov 2026, one time per phone: R1800 is 99% DM. Only replaces the old
   // 90% placeholder -- a value someone already corrected is left alone.
