@@ -3668,6 +3668,17 @@ function migrateState(){
     });
     state.redmond2ozFixed = true;
   }
+  // Dec 2026, one time per phone: flax screenings load LAST in every
+  // ration (after any fixed R1800 / Redmond lines). Order of everything
+  // else is unchanged.
+  if(!state.flaxLastApplied){
+    const isFlax = it=>/flax/i.test(((state.ingredients.find(i=>i.id===it.ingredientId)||{}).name||''));
+    state.rations.forEach(r=>{
+      if(!r.items) return;
+      r.items = r.items.filter(it=>!isFlax(it)).concat(r.items.filter(isFlax));
+    });
+    state.flaxLastApplied = true;
+  }
   // Nov 2026, one time per phone: R1800 is 99% DM. Only replaces the old
   // 90% placeholder -- a value someone already corrected is left alone.
   if(!state.r1800DmSet){
