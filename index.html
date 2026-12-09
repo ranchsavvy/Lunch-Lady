@@ -3585,6 +3585,37 @@ function migrateState(){
     }
     state.starterPresetAdded = true;
   }
+  // Dec 2026, one time per phone: add Step 2a and Step 2b (as-fed %,
+  // listed in loading order). Reference total 0 like Starter -- pens carry
+  // a %BW or flat-DM target. Ingredients matched by name (the default
+  // "Silage" / "Flax screenings" names count); created only if missing.
+  // A ration already named Step 2a / Step 2b is left alone.
+  if(!state.step2RationsAdded){
+    const ingId = (names)=>{
+      for(const n of names){
+        const ing = state.ingredients.find(i=>(i.name||'').trim().toLowerCase()===n.toLowerCase());
+        if(ing) return ing.id;
+      }
+      const ing = {id:uid(), name:names[0], dmPct:guessDmPct(names[0])};
+      state.ingredients.push(ing);
+      return ing.id;
+    };
+    const silage = ingId(['Silage','Corn Silage']);
+    const hay = ingId(['Ground Hay']);
+    const ddgs = ingId(['DDGS']);
+    const corn = ingId(['Corn']);
+    const flax = ingId(['Flax screenings','Flax']);
+    const presets = [
+      {name:'Step 2a', items:[[silage,45],[hay,31],[ddgs,15],[corn,5],[flax,4]]},
+      {name:'Step 2b', items:[[silage,45],[hay,22],[ddgs,15],[flax,8],[corn,10]]}
+    ];
+    presets.forEach(p=>{
+      if(state.rations.some(r=>(r.name||'').trim().toLowerCase()===p.name.toLowerCase())) return;
+      state.rations.push({id:uid(), name:p.name, referenceTotalAsFed:0,
+        items:p.items.map(([ingredientId,pctAsFed])=>({ingredientId, pctAsFed}))});
+    });
+    state.step2RationsAdded = true;
+  }
   // Nov 2026, one time per phone: R1800 is 99% DM. Only replaces the old
   // 90% placeholder -- a value someone already corrected is left alone.
   if(!state.r1800DmSet){
