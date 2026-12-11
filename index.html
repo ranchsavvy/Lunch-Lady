@@ -204,12 +204,15 @@ const BALE_TYPES = [
 ];
 const SM_SALT_MAX = 10;   // salt bag picker runs 0-10
 const SALT_BAG_LB = 50;   // used only for the lb column in the daily report
-// DDGS goes out in a volumetric feeder (no scale). The crew logs feeder
-// fills in quarter steps; lb = fills x what a full feeder holds. The full
-// weight lives in Settings (default below) and is snapshotted onto each
-// entry, so changing it later never rewrites history.
-const DDGS_FEEDER_LB_DEFAULT = 1400;
-const DDGS_FILL_CHOICES = [0.5, 1, 1.5, 2];  // the only fills the crew can pick
+// DDGS goes out in a volumetric feeder (no scale), so the crew picks one
+// of these drop sizes -- or Other, with the lbs typed in the comments.
+// Edit here to change the choices. Each entry stores its lbs, so editing
+// this list never rewrites history.
+const DDGS_LB_CHOICES = [
+  {lb:900,  label:'900 lb'},
+  {lb:1400, label:'1,400 lb (full load)'}
+];
+const DDGS_FEEDER_LB_DEFAULT = 1400; // only for reading Dec 10-11 entries logged as feeder fills
 
 function uid(){
   if(window.crypto && crypto.randomUUID) return crypto.randomUUID();
@@ -277,7 +280,7 @@ function defaultState(){
   const r1800 = {id: uid(), name:'R1800', dmPct: 99};
   return {
     version:4,
-    settings:{ yellowPct:3, redPct:6, reporterName:'', wagonCapacityLb:0, ddgsFeederLb:DDGS_FEEDER_LB_DEFAULT },
+    settings:{ yellowPct:3, redPct:6, reporterName:'', wagonCapacityLb:0 },
     ingredients:[groundHay, silage, ddgs, oats, corn, flax, r1800],
     rations:[starterRation(groundHay.id, silage.id, ddgs.id, r1800.id)],
     starterPresetAdded:true,
@@ -1124,32 +1127,30 @@ function smSummaryParts(e){
     const lbs = smMineralLbs(e);
     parts.push(`${smMineralShort(e.mineralType)}: ${fmt(Number(e.mineralAmount)||0)} ${e.mineralUnit||''}${lbs!==null?` (${fmt(lbs)} lb)`:''}`);
   }
-  const fills = Number(e.ddgsFills)||0;
-  if(e.ddgsOther) parts.push('DDGS: Other (lbs in comments)');
-  else if(fills>0) parts.push(`DDGS: ${ddgsLoadsLabel(fills)} (${fmt(smDdgsLbs(e))} lb)`);
+  if(hasDdgs(e)) parts.push('DDGS: '+ddgsAmountLabel(e));
   return parts;
 }
 /* ---- DDGS (volumetric feeder) ---- */
-// ½ load / Full load / 1½ loads / 2 loads -- same words as the picker
-function ddgsLoadsLabel(f){
-  if(f===0.5) return '½ load';
-  if(f===1) return 'Full load';
-  return `${fillsLabel(f)} load${f>1?'s':''}`;
-}
-// "Other" = an amount that isn't one of the picker's loads; the crew
-// describes it in the note, so it carries no pounds
-function hasDdgs(e){ return !!e && (e.ddgsOther || (Number(e.ddgsFills)||0)>0); }
-function ddgsFeederLb(){ return Number(state.settings.ddgsFeederLb)||DDGS_FEEDER_LB_DEFAULT; }
+// An entry carries ddgsLbs (one of DDGS_LB_CHOICES), or ddgsOther (lbs
+// typed in the comments, so no number), or -- only entries logged Dec
+// 10-11 2026 -- ddgsFills x ddgsLbPerFill from the first feeder-fill picker.
+function hasDdgs(e){ return !!e && (e.ddgsOther || (Number(e.ddgsLbs)||0)>0 || (Number(e.ddgsFills)||0)>0); }
+function ddgsFeederLb(){ return DDGS_FEEDER_LB_DEFAULT; }
 function smDdgsLbs(e){
+  if(!e || e.ddgsOther) return null;
+  if((Number(e.ddgsLbs)||0)>0) return round1(Number(e.ddgsLbs));
   const fills = Number(e.ddgsFills)||0;
   if(!(fills>0)) return null;
   return round1(fills * (Number(e.ddgsLbPerFill)||ddgsFeederLb()));
 }
-// 1.5 -> "1½", 0.25 -> "¼"
-function fillsLabel(f){
-  const whole = Math.floor(f+1e-9), frac = Math.round((f-whole)*4);
-  const q = ['','¼','½','¾'][frac]||'';
-  return (whole?String(whole):(q?'':'0')) + q;
+function ddgsChoiceLabel(lb){
+  const c = DDGS_LB_CHOICES.find(c=>c.lb===lb);
+  return c ? c.label : `${fmt(lb)} lb`;
+}
+function ddgsAmountLabel(e){
+  if(e.ddgsOther) return 'Other (lbs in comments)';
+  const lbs = smDdgsLbs(e);
+  return lbs!==null ? ddgsChoiceLabel(lbs) : '';
 }
 // The herd's most recent DDGS day before `beforeDate` (all drops that day
 // summed) and how long it lasted until `beforeDate`. Same idea as bales:
@@ -1163,11 +1164,10 @@ function ddgsPrevStretch(herdRef, beforeDate, excludeId){
   const day = hits.filter(x=>x.date===lastDate);
   const other = day.some(x=>x.e.ddgsOther); // amount only in a note -- no rate
   const lbs = other ? null : round1(day.reduce((s,x)=>s+(smDdgsLbs(x.e)||0),0));
-  const fills = day.reduce((s,x)=>s+(Number(x.e.ddgsFills)||0),0);
   const head = day.map(x=>x.e.headCount).find(h=>h!=null);
   const days = daysBetween(lastDate, beforeDate);
   const perHdDay = (!other && head>0 && days>0) ? round1(lbs/head/days*100)/100 : null;
-  return {date:lastDate, lbs, fills, other, days, head: head??null, perHdDay};
+  return {date:lastDate, lbs, other, days, head: head??null, perHdDay};
 }
 function smCsvRows(fc){
   const rows = [];
@@ -1179,14 +1179,11 @@ function smCsvRows(fc){
       const lbs = smMineralLbs(e);
       rows.push([...base, `${e.mineralType} - ${Number(e.mineralAmount)||0} ${e.mineralUnit||''}`.trim(), '', lbs??'', '', '', 'no']);
     }
-    const fills = Number(e.ddgsFills)||0;
-    if(e.ddgsOther){
+    if(hasDdgs(e)){
+      const lbs = smDdgsLbs(e);
+      const label = e.ddgsOther ? 'Other (lbs in comments)' : `${lbs} lb${lbs===ddgsFeederLb()?' (full load)':''}`;
       rows.push([fc.date, reporterName(), 'SM'+(i+1), e.herd, e.headCount??'', 'DDGS feeder',
-        'DDGS - Other (lbs in comments)', '', '', '', '', 'no']);
-    } else if(fills>0){
-      const per = Number(e.ddgsLbPerFill)||ddgsFeederLb();
-      rows.push([fc.date, reporterName(), 'SM'+(i+1), e.herd, e.headCount??'', 'DDGS feeder',
-        `DDGS - ${ddgsLoadsLabel(fills).replace('½',' 1/2').replace(/^ /,'')} (full = ${per} lb)`, '', smDdgsLbs(e), '', '', 'no']);
+        `DDGS - ${label}`, '', lbs??'', '', '', 'no']);
     }
     if((e.notes||'').trim()) rows.push([...base, `Note: ${e.notes.trim()}`, '', '', '', '', 'no']);
   });
@@ -2375,11 +2372,11 @@ function openSaltMineralSheet(existing){
   let herdKey = editing ? (keyForEntry(existing) || '__other__')
                         : (keyForEntry(lastEntry && lastEntry.e) || (herdOpts[0] ? herdOpts[0].key : '__other__'));
   let draft = editing ? JSON.parse(JSON.stringify(existing)) : {
-    id: uid(), herd: '', saltBags: 0, mineralType: '', mineralAmount: '', mineralUnit: '', ddgsFills: 0, ddgsOther: false, notes: ''
+    id: uid(), herd: '', saltBags: 0, mineralType: '', mineralAmount: '', mineralUnit: '', ddgsLbs: 0, ddgsOther: false, notes: ''
   };
-  // lb per fill: an edited entry keeps the weight it was logged with
-  const ddgsPer = (editing && Number(existing.ddgsLbPerFill)>0) ? Number(existing.ddgsLbPerFill) : ddgsFeederLb();
-  draft.ddgsLbPerFill = ddgsPer;
+  // an entry from the old feeder-fill picker opens with its pounds
+  if(editing && !draft.ddgsOther && !(Number(draft.ddgsLbs)>0) && (Number(draft.ddgsFills)||0)>0) draft.ddgsLbs = smDdgsLbs(draft);
+  delete draft.ddgsFills; delete draft.ddgsLbPerFill;
   function applyHerdKey(){
     const o = herdOpts.find(o=>o.key===herdKey);
     if(o){ draft.herd = o.name; draft.rsHerdId = o.rsHerdId; }
@@ -2415,7 +2412,7 @@ function openSaltMineralSheet(existing){
     const lbs = smDdgsLbs(draft);
     const head = ddgsHead();
     let out = prev
-      ? `Last DDGS: <b>${displayDate(prev.date)}</b> &mdash; ${prev.other?'Other (lbs in comments)':`${ddgsLoadsLabel(prev.fills)}, ~${fmt(prev.lbs)} lb`}.${prev.days>0&&prev.perHdDay!==null?` Lasted ${prev.days} day${prev.days===1?'':'s'} &rarr; <b>${prev.perHdDay.toFixed(2)} lb/hd/day</b>.`:''}`
+      ? `Last DDGS: <b>${displayDate(prev.date)}</b> &mdash; ${prev.other?'Other (lbs in comments)':`~${fmt(prev.lbs)} lb`}.${prev.days>0&&prev.perHdDay!==null?` Lasted ${prev.days} day${prev.days===1?'':'s'} &rarr; <b>${prev.perHdDay.toFixed(2)} lb/hd/day</b>.`:''}`
       : `No earlier DDGS for ${escapeHtml(herd)} on this phone.`;
     if(lbs && head>0){
       out += `<br>This drop: ~${fmt(lbs)} lb = ${(lbs/head).toFixed(1)} lb/hd`;
@@ -2441,11 +2438,12 @@ function openSaltMineralSheet(existing){
     // an old entry whose product was since removed from the list keeps showing it
     const orphanMin = (draft.mineralType && !smMineralDef(draft.mineralType))
       ? `<option value="${escapeHtml(draft.mineralType)}" selected>${escapeHtml(draft.mineralType)} (no longer listed)</option>` : '';
-    const fillOpts = [0, ...DDGS_FILL_CHOICES];
-    if(Number(draft.ddgsFills)>0 && !fillOpts.includes(Number(draft.ddgsFills))) fillOpts.push(Number(draft.ddgsFills));
-    const curDdgs = draft.ddgsOther ? 'other' : Number(draft.ddgsFills||0);
-    const ddgsOpts = fillOpts.map(f=>`<option value="${f}" ${curDdgs===f?'selected':''}>${f===0?'None':`${ddgsLoadsLabel(f)} (${fmt(f*ddgsPer)} lb)`}</option>`).join('')
-      + `<option value="other" ${curDdgs==='other'?'selected':''}>Other (lbs in comments)</option>`;
+    const lbOpts = DDGS_LB_CHOICES.map(c=>c.lb);
+    if(Number(draft.ddgsLbs)>0 && !lbOpts.includes(Number(draft.ddgsLbs))) lbOpts.push(Number(draft.ddgsLbs)); // old entry, odd amount
+    const curDdgs = draft.ddgsOther ? 'other' : Number(draft.ddgsLbs||0);
+    const ddgsOpts = `<option value="0" ${curDdgs===0?'selected':''}>None</option>`
+      + lbOpts.map(lb=>`<option value="${lb}" ${curDdgs===lb?'selected':''}>${escapeHtml(ddgsChoiceLabel(lb))}</option>`).join('')
+      + `<option value="other" ${curDdgs==='other'?'selected':''}>Other (add lbs in the comments)</option>`;
     const unitOpts = SM_UNITS.map(u=>`<option value="${u}" ${u===draft.mineralUnit?'selected':''}>${u}</option>`).join('');
     const html = `
     <div class="overlay" id="overlay">
@@ -2466,7 +2464,7 @@ function openSaltMineralSheet(existing){
           <div><label>Amount</label><input type="number" inputmode="decimal" id="smAmount" value="${draft.mineralAmount??''}" placeholder="e.g. 2"></div>
           <div><label>Unit</label><select id="smUnit">${unitOpts}</select></div>
         </div>` : ''}
-        <label style="margin-top:12px">DDGS <span class="muted">(full load = ${fmt(ddgsPer)} lb)</span></label>
+        <label style="margin-top:12px">DDGS</label>
         <select id="smDdgs">${ddgsOpts}</select>
         <div class="muted" id="smDdgsInfo" style="margin-top:4px">${ddgsInfoHtml()}</div>
         <label style="margin-top:12px">Other feed / comments${draft.ddgsOther?' <b class="text-warn">&mdash; enter the DDGS lbs</b>':''}</label>
@@ -2502,7 +2500,7 @@ function openSaltMineralSheet(existing){
     document.getElementById('smDdgs').onchange = e=>{
       const v = e.target.value, wasOther = draft.ddgsOther;
       draft.ddgsOther = v==='other';
-      draft.ddgsFills = draft.ddgsOther ? 0 : (Number(v)||0);
+      draft.ddgsLbs = draft.ddgsOther ? 0 : (Number(v)||0);
       if(wasOther!==draft.ddgsOther){ paintSheet(); if(draft.ddgsOther) document.getElementById('smNotes')?.focus(); }
       else patchLive();
     };
@@ -2516,9 +2514,9 @@ function openSaltMineralSheet(existing){
       if(!herd){ showToast('Pick or type a herd'); return; }
       if(draft.mineralType && !(amt>0)){ showToast('Enter the mineral amount'); return; }
       const ddgsOther = !!draft.ddgsOther;
-      const fills = ddgsOther ? 0 : (Number(draft.ddgsFills)||0);
+      const ddgsLbs = ddgsOther ? 0 : (Number(draft.ddgsLbs)||0);
       if(ddgsOther && !notes){ showToast('Enter the DDGS lbs in Other feed / comments'); return; }
-      if(!salt && !draft.mineralType && !fills && !ddgsOther && !notes){ showToast('Enter salt, mineral, DDGS, or a comment'); return; }
+      if(!salt && !draft.mineralType && !ddgsLbs && !ddgsOther && !notes){ showToast('Enter salt, mineral, DDGS, or a comment'); return; }
       // head count is a snapshot at delivery (for per-head intake math later);
       // re-saving an edit on the same herd keeps the original snapshot
       const opt = herdOpts.find(o=>o.key===herdKey);
@@ -2536,9 +2534,8 @@ function openSaltMineralSheet(existing){
         mineralType: draft.mineralType||'',
         mineralAmount: draft.mineralType ? amt : null,
         mineralUnit: draft.mineralType ? (draft.mineralUnit||'') : '',
-        ddgsFills: fills,
+        ddgsLbs,
         ddgsOther,
-        ddgsLbPerFill: fills>0 ? ddgsPer : null,
         notes,
         createdAt: draft.createdAt || new Date().toISOString()
       };
@@ -3414,13 +3411,6 @@ function renderSettings(){
   </div>
 
   <div class="card">
-    <h2>DDGS Feeder</h2>
-    <label>Full feeder holds (lb)</label>
-    <input type="number" inputmode="numeric" id="ddgsFeederLb" value="${ddgsFeederLb()}">
-    <div class="muted" style="margin-top:6px">DDGS drops are logged as ½, full, 1½, or 2 loads on the Salt / Mineral / DDGS sheet (or Other, with the lbs typed in the comments); pounds = loads &times; this number. Entries already logged keep the weight they were saved with.</div>
-  </div>
-
-  <div class="card">
     <h2>Variance Colors</h2>
     <div class="field-row">
       <div>
@@ -3488,11 +3478,6 @@ function wireSettingsEvents(){
   document.getElementById('reporterName').onchange = e=>{ state.settings.reporterName = e.target.value; saveState(); };
   document.getElementById('yellowPct').onchange = e=>{ state.settings.yellowPct = Number(e.target.value)||0; saveState(); };
   document.getElementById('redPct').onchange = e=>{ state.settings.redPct = Number(e.target.value)||0; saveState(); };
-  document.getElementById('ddgsFeederLb').onchange = e=>{
-    const v = Number(e.target.value);
-    state.settings.ddgsFeederLb = v>0 ? Math.round(v) : DDGS_FEEDER_LB_DEFAULT;
-    saveState(); render();
-  };
   document.getElementById('wagonCapacityLb').onchange = e=>{ state.settings.wagonCapacityLb = Math.max(0, Number(e.target.value)||0); saveState(); };
   document.querySelectorAll('[data-renameing]').forEach(inp=>inp.addEventListener('change', e=>{
     const ing = state.ingredients.find(i=>i.id===e.target.dataset.renameing);
@@ -3615,7 +3600,7 @@ function migrateState(){
   // monthly-report reminders start with the month this version first runs,
   // so a phone isn't nagged about old test months
   if(!state.monthlyReportsFrom) state.monthlyReportsFrom = todayStr().slice(0,7);
-  if(state.settings.ddgsFeederLb===undefined) state.settings.ddgsFeederLb = DDGS_FEEDER_LB_DEFAULT; // Dec 2026
+  delete state.settings.ddgsFeederLb; // Dec 2026: feeder-size setting dropped for fixed DDGS choices
   if(state.settings.wagonCapacityLb===undefined) state.settings.wagonCapacityLb = 0; // 0 = not set, no capacity checks
   delete state.settings.writePassphrase; // leftover from a briefly-shipped cloud-sync build
   delete state.settings.smForm; // leftover from the dropped Google Form posting
