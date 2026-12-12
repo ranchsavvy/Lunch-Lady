@@ -357,12 +357,34 @@ function feedCallHasContent(fc){
     || (fc.fieldDeliveries && fc.fieldDeliveries.length>0)
     || (fc.saltMineral && fc.saltMineral.length>0)));
 }
+// A saved report remembers a fingerprint of what it contained. If the day
+// changes afterward (a fixed scale number, a forgotten load, a new comment)
+// the fingerprint no longer matches, so the day goes back on the to-send
+// list and the next save goes out as "(revised)", "(revised 2)"...
+// The person's name is left out of the fingerprint so setting it later
+// doesn't flag every old day.
+function reportFingerprint(fc){
+  const rows = dailyReportRows(fc).map(r=>{ const c=r.slice(); c.splice(1,1); return c; });
+  const str = JSON.stringify([rows, (fc.comments||'').trim()]);
+  let h = 5381;
+  for(let i=0;i<str.length;i++) h = ((h<<5)+h + str.charCodeAt(i)) | 0;
+  return String(h>>>0);
+}
+function reportChangedSinceSaved(fc){
+  return !!(fc && fc.reportDriveAt && fc.reportHash && feedCallHasContent(fc) && reportFingerprint(fc)!==fc.reportHash);
+}
+function reportNeedsSending(fc){
+  return feedCallHasContent(fc) && (!fc.reportDriveAt || reportChangedSinceSaved(fc));
+}
 function pendingReportDates(){
   const today = todayStr();
   return state.feedCalls
-    .filter(fc=> fc.date < today && feedCallHasContent(fc) && !fc.reportDriveAt)
+    .filter(fc=> fc.date < today && reportNeedsSending(fc))
     .map(fc=>fc.date)
     .sort();
+}
+function fileSafeName(){
+  return (state.settings.reporterName||'').trim().replace(/[^\w .-]/g,'') || 'name not set';
 }
 
 const REPORT_HEADER = ['Date','Logged By','Load #','Pens','Total Head','Ration','Ingredient','Target lb','Actual lb','Variance lb','Variance %','Skipped'];
@@ -377,14 +399,13 @@ function buildDailyReportCsv(fc){
 function dailyReportRows(fc){
   const rows = [];
   fc.loads.forEach((l,i)=>{
-    const ration = rationById(l.rationId);
-    const rationName = l.rationName || (ration ? ration.name : '');
+    const rationName = loadRationName(l);
     const penNames = (l.pens||[]).map(p=> penShare(p)<1 ? `${p.penName} (${Math.round(penShare(p)*100)}%)` : p.penName).join('; '); // split pen tagged w/ its share, no new columns
     const totalHead = (l.pens||[]).reduce((s,p)=>s+(p.headCount||0),0);
     (l.entries||[]).forEach(e=>{
       rows.push([
         fc.date, reporterName(), i+1, penNames, totalHead, rationName,
-        e.ingredientName || ingredientName(e.ingredientId), e.targetIncremental,
+        entryIngName(l, e), e.targetIncremental,
         e.actualIncremental??'', e.variance??'', e.variancePct??'', e.skipped?'yes':'no'
       ]);
     });
@@ -425,13 +446,22 @@ function dailyReportRows(fc){
 
 async function shareReportToDrive(fc){
   const csv = buildDailyReportCsv(fc);
-  const filename = `feed-report-${fc.date}.csv`;
+  // first save: no tag. Saved again after the day changed: (revised),
+  // (revised 2)... Re-saving with nothing changed reuses the same name.
+  const rev = fc.reportDriveAt && reportChangedSinceSaved(fc) ? (fc.reportRevision||0)+1 : (fc.reportRevision||0);
+  const tag = rev===0 ? '' : (rev===1 ? ' (revised)' : ` (revised ${rev})`);
+  const filename = `Feed report ${fc.date} - ${fileSafeName()}${tag}.csv`;
+  const markSent = ()=>{
+    fc.reportDriveAt = new Date().toISOString();
+    fc.reportRevision = rev;
+    fc.reportHash = reportFingerprint(fc);
+    saveState();
+  };
   const file = new File([csv], filename, {type:'text/csv'});
   if(navigator.canShare && navigator.canShare({files:[file]})){
     try{
-      await navigator.share({files:[file], title:`Feed report ${fc.date}`});
-      fc.reportDriveAt = new Date().toISOString();
-      saveState();
+      await navigator.share({files:[file], title: filename.replace(/\.csv$/,'')});
+      markSent();
       showToast('Shared - pick Drive to save it there');
       render();
       return;
@@ -441,8 +471,7 @@ async function shareReportToDrive(fc){
     }
   }
   downloadTextFile(csv, filename, 'text/csv'); // csv is already a fully-formed, escaped string -- write it as-is
-  fc.reportDriveAt = new Date().toISOString();
-  saveState();
+  markSent();
   showToast('Downloaded - upload it to Drive from your Files app');
   render();
 }
@@ -497,9 +526,8 @@ function buildMonthlyReportCsv(m){
 }
 async function shareMonthlyReport(m){
   const csv = buildMonthlyReportCsv(m);
-  const who = (state.settings.reporterName||'').trim().replace(/[^\w .-]/g,'') || 'name not set';
   // title must NOT start with "Feed report" -- that's how the daily files are found
-  const filename = `Monthly feed report ${m} - ${who}.csv`;
+  const filename = `Monthly feed report ${m} - ${fileSafeName()}.csv`;
   const markSent = ()=>{
     state.monthlyReports = state.monthlyReports || {};
     state.monthlyReports[m] = {sentAt: new Date().toISOString()};
@@ -897,6 +925,22 @@ function penAllocationRows(load){
 function wagonCapacity(){ return Number(state.settings.wagonCapacityLb)||0; }
 function loadHasActuals(load){
   return (load.entries||[]).some(e=> e.actualCumulative!==null && e.actualCumulative!==undefined && e.actualCumulative!=='');
+}
+// "Fed" = marked done or has any scale reading. A fed load can't be
+// deleted, and it keeps the ration/ingredient names it had that day.
+function loadIsFed(load){ return load.status==='done' || loadHasActuals(load); }
+function freezeLoadNames(load){
+  const ration = rationById(load.rationId);
+  if(!load.rationName) load.rationName = ration ? ration.name : '(ration deleted)';
+  (load.entries||[]).forEach(e=>{ if(!e.ingredientName) e.ingredientName = ingredientName(e.ingredientId); });
+}
+function loadRationName(load){
+  if(loadIsFed(load) && load.rationName) return load.rationName;
+  const ration = rationById(load.rationId);
+  return ration ? ration.name : (load.rationName || '(ration deleted)');
+}
+function entryIngName(load, e){
+  return (loadIsFed(load) && e.ingredientName) ? e.ingredientName : ingredientName(e.ingredientId);
 }
 function loadOverCapacity(load){
   const cap = wagonCapacity();
@@ -1317,6 +1361,51 @@ function repeatRows(fc){
   });
   return rows;
 }
+// "Repeat recent loads": each pen group's most recent load from the last
+// 7 days (or the last day anything was fed, if that's older), so loads fed
+// every other day or 3x a week show up without paging back to find them.
+// A pen group = the same set of pens; its newest day wins, so a pen that
+// moved to a new ration only offers the new one. Rows drop off once the
+// day being viewed already has that many loads for the same pens (copied
+// or built by hand); deleting one brings its row back.
+function shortDate(dstr){
+  const [y,m,d]=dstr.split('-').map(Number);
+  return new Date(y,m-1,d).toLocaleDateString(undefined,{weekday:'short', month:'numeric', day:'numeric'});
+}
+function penSetKey(load){
+  return [...new Set((load.pens||[]).map(p=>p.rosterId || ('name:'+(p.penName||'').trim().toLowerCase())))].sort().join('|');
+}
+function recentRepeatRows(viewDate, viewFc){
+  const [y,m,d] = viewDate.split('-').map(Number);
+  const cut = new Date(y,m-1,d-7);
+  const cutStr = `${cut.getFullYear()}-${String(cut.getMonth()+1).padStart(2,'0')}-${String(cut.getDate()).padStart(2,'0')}`;
+  const newest = findPreviousFeedCall(viewDate);
+  if(!newest) return [];
+  const days = state.feedCalls
+    .filter(f=> f.date<viewDate && f.loads && f.loads.length && (f.date>=cutStr || f.date===newest.date))
+    .sort((a,b)=> b.date.localeCompare(a.date));
+  const seen = {}, rows = [];
+  days.forEach(f=>{
+    const byKey = {};
+    repeatRows(f).forEach(r=>{
+      const k = penSetKey(r.load);
+      if(seen[k]) return;
+      (byKey[k] = byKey[k] || []).push({...r, date: f.date, key: k});
+    });
+    Object.keys(byKey).forEach(k=>{ seen[k] = true; byKey[k].forEach(r=>rows.push(r)); });
+  });
+  // what the viewed day already has, per pen group
+  const have = {};
+  if(viewFc) repeatRows(viewFc).forEach(r=>{ const k = penSetKey(r.load); have[k] = (have[k]||0)+1; });
+  const shown = {};
+  const out = rows.filter(r=>{
+    shown[r.key] = (shown[r.key]||0)+1;
+    return shown[r.key] > (have[r.key]||0);
+  });
+  out.forEach(r=>{ r.lastFed = true; });
+  // oldest "last fed" first: the 3x/week loads that are due float up
+  return out.sort((a,b)=> a.date.localeCompare(b.date));
+}
 function renderToday(){
   const fc = state.feedCalls.find(f=>f.date===currentDate);
   const loads = fc ? fc.loads : [];
@@ -1330,7 +1419,7 @@ function renderToday(){
   const showBanner = currentDate===todayStr() && pending.length>0;
   const banner = showBanner ? `
   <div class="card" style="border-color:var(--yellow);background:var(--yellow-bg)" data-jumpdate="${pending[0]}" id="pendingReportBanner">
-    <b>${pending.length} earlier day${pending.length===1?'':'s'} still need${pending.length===1?'s':''} a report sent.</b>
+    <b>${pending.length} earlier day${pending.length===1?'':'s'} still need${pending.length===1?'s':''} a report sent${(()=>{const c=pending.filter(d=>reportChangedSinceSaved(state.feedCalls.find(f=>f.date===d))).length;return c?` (${c} changed since saved)`:'';})()}.</b>
     <div class="muted" style="margin-top:4px">Tap to jump to ${displayDate(pending[0])}${pending.length>1?' (oldest first)':''}.</div>
   </div>` : '';
   const pendingMonths = currentDate===todayStr() ? pendingMonthlyReports() : [];
@@ -1341,25 +1430,30 @@ function renderToday(){
     ${pendingMonths.map(m=>`<button class="btn block" style="margin-top:8px" data-sendmonth="${m}">Save ${monthLabel(m)} report to Drive</button>`).join('')}
   </div>` : '';
 
+  const backupDays = state.lastBackupAt ? Math.floor((Date.now()-new Date(state.lastBackupAt).getTime())/86400000) : null;
+  const backupBanner = (currentDate===todayStr() && state.feedCalls.some(feedCallHasContent) && (backupDays===null || backupDays>=30)) ? `
+  <div class="card" style="border-color:var(--yellow);background:var(--yellow-bg)">
+    <b>${backupDays===null?'No backup saved from this phone yet.':`Last backup was ${backupDays} days ago.`}</b>
+    <div class="muted" style="margin-top:4px">Rations, pens and settings live only on this phone. A backup in Drive gets them back if the phone dies.</div>
+    <button class="btn block" style="margin-top:8px" id="backupNowBtn">Save Backup to Drive</button>
+  </div>` : '';
   const reportCard = feedCallHasContent(fc) ? `
   <div class="card">
     <h2>Daily Report</h2>
     <label>Comments for this day's report (optional)</label>
     <textarea id="reportComments" rows="3" placeholder="e.g. scale reading off on the DDGS auger, short on hay">${escapeHtml(fc.comments||'')}</textarea>
     <div class="field-row" style="margin-top:10px">
-      <button class="btn ${fc.reportDriveAt?'ghost':'secondary'} block" id="saveToDriveBtn">${fc.reportDriveAt?'✅ Saved to Drive':'Save to Drive'}</button>
+      ${reportChangedSinceSaved(fc)
+        ? `<button class="btn block" id="saveToDriveBtn">Save Revised Report to Drive</button>`
+        : `<button class="btn ${fc.reportDriveAt?'ghost':'secondary'} block" id="saveToDriveBtn">${fc.reportDriveAt?'✅ Saved to Drive':'Save to Drive'}</button>`}
     </div>
+    ${reportChangedSinceSaved(fc) ? `<div class="muted" style="margin-top:6px">Changed since the report was saved ${new Date(fc.reportDriveAt).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})}. Save again so Drive has the right numbers -- it goes out marked (revised).</div>` : ''}
   </div>` : '';
 
-  const prevFc = findPreviousFeedCall(currentDate);
-  // once a row has been copied to today it drops off the list; deleting
-  // the copied load from today brings it back
-  const alreadyCopied = {};
-  if(prevFc) loads.forEach(l=>{ if(l.copiedFrom && l.copiedFrom.date===prevFc.date) alreadyCopied[l.copiedFrom.key] = true; });
-  const repeatList = prevFc ? repeatRows(prevFc).filter(r=>!alreadyCopied[r.group || r.load.id]) : [];
+  const repeatList = recentRepeatRows(currentDate, fc);
   const repeatCard = repeatList.length ? `
   <div class="card">
-    <div class="muted" style="font-weight:700;margin-bottom:6px">Repeat from ${displayDate(prevFc.date)}</div>
+    <div class="muted" style="font-weight:700;margin-bottom:6px">Repeat recent loads</div>
     ${repeatList.map(r=>{
       const l = r.load;
       const ration = rationById(l.rationId);
@@ -1368,9 +1462,9 @@ function renderToday(){
       <div class="row" style="padding:6px 0;border-bottom:1px solid #eee">
         <div>
           <div>${escapeHtml(penNames)}</div>
-          <div class="muted">${ration?escapeHtml(ration.name):(l.rationName?escapeHtml(l.rationName):'(ration deleted)')}${r.pieces>1?` &middot; was split into ${r.pieces} wagon loads`:''}</div>
+          <div class="muted">${r.lastFed?`last fed ${escapeHtml(shortDate(r.date))} &middot; `:''}${ration?escapeHtml(ration.name):(l.rationName?escapeHtml(l.rationName):'(ration deleted)')}${r.pieces>1?` &middot; was split into ${r.pieces} wagon loads`:''}</div>
         </div>
-        <button class="btn secondary small" ${r.group?`data-repeatgroup="${r.group}"`:`data-repeatload="${l.id}"`} data-repeatdate="${prevFc.date}">Copy to ${currentDate===todayStr()?'Today':escapeHtml(displayDate(currentDate))} &rarr;</button>
+        <button class="btn secondary small" ${r.group?`data-repeatgroup="${r.group}"`:`data-repeatload="${l.id}"`} data-repeatdate="${r.date}">Copy to ${currentDate===todayStr()?'Today':escapeHtml(displayDate(currentDate))} &rarr;</button>
       </div>`;
     }).join('')}
   </div>` : '';
@@ -1378,6 +1472,7 @@ function renderToday(){
   return `
   ${banner}
   ${monthBanner}
+  ${backupBanner}
   <div class="card">
     <div class="row">
       <button class="link" id="prevDay">◀ prev</button>
@@ -1507,9 +1602,9 @@ function renderLoadCard(load, fc){
     <div class="row">
       <div>
         <div style="font-weight:700">${penNames}</div>
-        <div class="muted">${pos?`<b>Wagon load ${pos.n} of ${pos.of}</b> &middot; `:''}${totalHead} hd total &middot; ${ration ? escapeHtml(ration.name) : '(ration deleted)'}</div>
+        <div class="muted">${pos?`<b>Wagon load ${pos.n} of ${pos.of}</b> &middot; `:''}${totalHead} hd total &middot; ${escapeHtml(loadRationName(load))}</div>
       </div>
-      <button class="small-x" data-delload="${load.id}">✕</button>
+      ${loadIsFed(load) ? '' : `<button class="small-x" data-delload="${load.id}">✕</button>`}
     </div>
     <div class="row" style="margin-top:8px">
       <div class="muted">Target: <b>${fmt(load.totalTargetLbs)} lb</b>${load.totalActualLbs!==null?` &nbsp;Actual: <b>${fmt(load.totalActualLbs)} lb</b> ${varTag}`:''}</div>
@@ -1561,9 +1656,11 @@ function wireTabEvents(){
       openLoadId = b.dataset.openload; render();
     }));
     document.querySelectorAll('[data-delload]').forEach(b=>b.addEventListener('click', ()=>{
-      confirmAction("Remove this load from today's feed call? This deletes its entered data too.", ()=>{
+      confirmAction(`Remove this load from ${currentDate===todayStr()?"today's":displayDate(currentDate)+"'s"} feed call?`, ()=>{
         const fc = state.feedCalls.find(f=>f.date===currentDate);
-        fc.loads = fc.loads.filter(l=>l.id!==b.dataset.delload);
+        const l = fc && fc.loads.find(x=>x.id===b.dataset.delload);
+        if(!l || loadIsFed(l)){ showToast("Already fed -- can't be deleted"); render(); return; }
+        fc.loads = fc.loads.filter(x=>x.id!==b.dataset.delload);
         saveState(); render();
       });
     }));
@@ -1611,6 +1708,7 @@ function wireTabEvents(){
     document.querySelectorAll('[data-sendmonth]').forEach(b=>b.addEventListener('click', e=>{
       shareMonthlyReport(e.currentTarget.dataset.sendmonth);
     }));
+    document.getElementById('backupNowBtn')?.addEventListener('click', ()=> saveBackup());
     document.getElementById('pendingReportBanner')?.addEventListener('click', e=>{
       currentDate = e.currentTarget.dataset.jumpdate; render();
     });
@@ -2608,7 +2706,7 @@ function renderLoadEntry(loadId){
     return `
     <tr id="row-${idx}">
       <td>
-        <div style="font-weight:600">${escapeHtml(ingredientName(e.ingredientId))}</div>
+        <div style="font-weight:600">${escapeHtml(entryIngName(load, e))}</div>
         <div class="checkbox-row muted"><input type="checkbox" id="skipCb-${idx}" data-skip="${idx}" ${e.skipped?'checked':''}> not fed today</div>
       </td>
       <td id="targetCell-${idx}">${targetCellHtml(e)}</td>
@@ -2641,7 +2739,7 @@ function renderLoadEntry(loadId){
   <div class="fs-header">
     <button class="back" id="backBtn">←</button>
     <div>
-      <div style="font-weight:700">${ration?escapeHtml(ration.name):'(ration deleted)'}</div>
+      <div style="font-weight:700">${escapeHtml(loadRationName(load))}</div>
       <div class="sub">${(()=>{const pos=splitPosition(fc,load);return pos?`Wagon load ${pos.n} of ${pos.of} &middot; `:'';})()}${totalHead} hd total &middot; ${displayDate(fc.date)}</div>
     </div>
   </div>
@@ -2724,6 +2822,7 @@ function renderLoadEntry(loadId){
       const idx = Number(e.target.dataset.actual);
       const v = e.target.value;
       load.entries[idx].actualCumulative = v===''? null : Number(v);
+      if(v!=='') freezeLoadNames(load); // first scale reading = fed; names lock to today's
       recomputeActuals(load); saveState();
       patchLoadEntryUI(load);
     });
@@ -2743,8 +2842,7 @@ function renderLoadEntry(loadId){
     // and the daily report is self-contained without needing live lookups.
     const markDone = ()=>{
       load.status='done'; load.completedAt=new Date().toISOString();
-      load.rationName = ration ? ration.name : '(ration deleted)';
-      load.entries.forEach(e=>{ e.ingredientName = ingredientName(e.ingredientId); });
+      freezeLoadNames(load);
       saveState();
     };
     if(unfilled){
@@ -3261,14 +3359,26 @@ function renderRationEditor(rationId){
     document.getElementById('saveRationBtn').onclick = ()=>{
       if(!draft.name.trim()){ showToast('Give the ration a name'); return; }
       if(draft.items.length===0){ showToast('Add at least one ingredient'); return; }
+      let refreshed = 0;
       if(isNew){ state.rations.push(draft); }
       else{
         const i = state.rations.findIndex(r=>r.id===rationId);
         state.rations[i] = draft;
+        // loads already set up for today (or later) on this ration, with no
+        // scale readings yet, get re-figured on the new mix. Anything with a
+        // reading, and anything on an earlier day, stays exactly as it was.
+        const today = todayStr();
+        state.feedCalls.forEach(fc=>{
+          if(fc.date < today) return;
+          fc.loads.forEach(l=>{
+            if(l.rationId!==draft.id || loadIsFed(l)) return;
+            buildTargets(l); refreshed++;
+          });
+        });
       }
       saveState();
       openRationId=null;
-      showToast('Ration saved');
+      showToast(refreshed ? `Ration saved -- ${refreshed} load${refreshed===1?'':'s'} updated to the new mix` : 'Ration saved');
       render();
     };
   }
@@ -3287,9 +3397,8 @@ function renderHistory(){
     let bls = fc.bales||[];
     if(filt){
       loads = loads.filter(l=>{
-        const r = rationById(l.rationId);
         const penMatch = (l.pens||[]).some(p=>p.penName.toLowerCase().includes(filt));
-        return penMatch || (r && r.name.toLowerCase().includes(filt));
+        return penMatch || loadRationName(l).toLowerCase().includes(filt);
       });
       fds = fds.filter(fd=> (fd.groupName||'').toLowerCase().includes(filt));
       sms = sms.filter(e=> (e.herd||'').toLowerCase().includes(filt) || (e.mineralType||'').toLowerCase().includes(filt) || (hasDdgs(e) && 'ddgs'.includes(filt)));
@@ -3306,7 +3415,7 @@ function renderHistory(){
         <div class="row">
           <div>
             <div style="font-weight:700">${penNames}</div>
-            <div class="muted">${totalHead} hd total &middot; ${ration?escapeHtml(ration.name):'(deleted)'}</div>
+            <div class="muted">${totalHead} hd total &middot; ${escapeHtml(loadRationName(l))}</div>
           </div>
           <span class="badge ${l.status==='done'?'done':'pending'}">${l.status==='done'?'Done':'Incomplete'}</span>
         </div>
@@ -3338,8 +3447,8 @@ function exportCsv(){
       const totalHead = (l.pens||[]).reduce((s,p)=>s+(p.headCount||0),0);
       l.entries.forEach(e=>{
         rows.push([
-          fc.date, penNames, totalHead, ration?ration.name:'',
-          ingredientName(e.ingredientId), e.targetIncremental,
+          fc.date, penNames, totalHead, loadRationName(l),
+          entryIngName(l, e), e.targetIncremental,
           e.actualIncremental??'', e.variance??'', e.variancePct??'', e.skipped?'yes':'no'
         ]);
       });
@@ -3369,7 +3478,7 @@ function exportPenSummaryCsv(){
       breakdown.forEach(p=>{
         const others = (l.pens||[]).filter(op=>op.id!==p.id).map(op=>op.penName).join('; ');
         rows.push([
-          fc.date, p.penName, p.headCount, p.adjustPct||0, ration?ration.name:'',
+          fc.date, p.penName, p.headCount, p.adjustPct||0, loadRationName(l),
           others, p.projectedWeightToday??'', p.targetDMIToday??'', p.targetTotal, p.actualTotal??'', p.variancePct??'',
           round1(penShare(p)*100) // <100 = pen was cut across wagon loads; sum its rows for the day
         ]);
@@ -3406,7 +3515,7 @@ function renderSettings(){
     <label>Your Name</label>
     <input type="text" id="reporterName" value="${escapeHtml(state.settings.reporterName||'')}" placeholder="e.g. Till">
     ${pending.length ? `
-    <div class="muted" style="margin-top:8px">${pending.length} day${pending.length===1?'':'s'} still need${pending.length===1?'s':''} a report sent: ${pending.map(d=>displayDate(d)).join(', ')}.</div>
+    <div class="muted" style="margin-top:8px">${pending.length} day${pending.length===1?'':'s'} still need${pending.length===1?'s':''} a report sent: ${pending.map(d=>displayDate(d)+(reportChangedSinceSaved(state.feedCalls.find(f=>f.date===d))?' (revised)':'')).join(', ')}.</div>
     ` : `<div class="muted" style="margin-top:8px">Every past day has a report on file.</div>`}
   </div>
 
@@ -3478,9 +3587,10 @@ function renderSettings(){
   <div class="card">
     <h2>Backup</h2>
     <p class="muted">Data is saved only on this phone/browser. Export a backup occasionally, especially before switching phones.</p>
-    <button class="btn secondary block" id="exportJsonBtn">Export Backup (JSON)</button>
+    <div class="muted" style="margin-bottom:8px">Last backup: ${state.lastBackupAt?new Date(state.lastBackupAt).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'}):'never'}</div>
+    <button class="btn secondary block" id="exportJsonBtn">Save Backup to Drive</button>
     <label style="margin-top:10px">Restore from Backup</label>
-    <input type="file" id="importJsonFile" accept="application/json">
+    <input type="file" id="importJsonFile" accept=".json,.txt,application/json,text/plain">
   </div>
 
   <div class="card">
@@ -3542,14 +3652,7 @@ function wireSettingsEvents(){
       saveState(); render();
     }
   };
-  document.getElementById('exportJsonBtn').onclick = ()=>{
-    const blob = new Blob([JSON.stringify(state,null,2)], {type:'application/json'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = `lunch-lady-backup-${todayStr()}.json`;
-    document.body.appendChild(a); a.click(); a.remove();
-    URL.revokeObjectURL(url);
-  };
+  document.getElementById('exportJsonBtn').onclick = ()=> saveBackup();
   document.getElementById('importJsonFile').onchange = e=>{
     const file = e.target.files[0];
     if(!file) return;
@@ -3573,6 +3676,29 @@ function wireSettingsEvents(){
       saveState(); showToast('All data cleared'); render();
     });
   };
+}
+
+// Backup goes out through the share sheet (pick Drive), same as reports.
+// Android's share sheet won't take a .json file, so it tries .json, then
+// the same contents as .txt (Restore reads either), then a plain download.
+async function saveBackup(){
+  const json = JSON.stringify(state,null,2);
+  const base = `Lunch Lady backup ${todayStr()} - ${fileSafeName()}`;
+  const markDone = ()=>{ state.lastBackupAt = new Date().toISOString(); saveState(); render(); };
+  const tries = [new File([json], base+'.json', {type:'application/json'}), new File([json], base+'.txt', {type:'text/plain'})];
+  for(const file of tries){
+    if(navigator.canShare && navigator.canShare({files:[file]})){
+      try{
+        await navigator.share({files:[file], title: base});
+        markDone(); showToast('Shared - pick Drive to save it there'); return;
+      }catch(e){
+        if(e && e.name==='AbortError') return;
+        break;
+      }
+    }
+  }
+  downloadTextFile(json, base+'.json', 'application/json');
+  markDone(); showToast('Backup downloaded - upload it to Drive from your Files app');
 }
 
 /* ================= shared: confirm modal & escaping ================= */
@@ -3831,13 +3957,21 @@ function migrateState(){
     fc.loads.forEach(load=>{
       if(!load.entries || load.entries.length===0) buildTargets(load);
       else recomputeActuals(load);
+      if(loadIsFed(load)) freezeLoadNames(load); // Dec 2026: fed loads keep the names they had
     });
+  });
+  // Dec 2026: reports saved before revision tracking existed count as
+  // matching what's on the phone now (no flood of "revised" on update)
+  state.feedCalls.forEach(fc=>{
+    if(fc.reportDriveAt && !fc.reportHash && feedCallHasContent(fc)) fc.reportHash = reportFingerprint(fc);
   });
 }
 
 migrateState();
 saveState();
 render();
+// ask the browser not to clear this app's storage when the phone runs low
+try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(()=>{}); }catch(e){}
 // background pull on open -- fire-and-forget, cached, never blocks the UI;
 // refreshRanchSavvy() guards its own re-render against open editors
 if(ranchSavvyConfigured()) refreshRanchSavvy(false);
