@@ -1370,7 +1370,7 @@ function renderToday(){
           <div>${escapeHtml(penNames)}</div>
           <div class="muted">${ration?escapeHtml(ration.name):(l.rationName?escapeHtml(l.rationName):'(ration deleted)')}${r.pieces>1?` &middot; was split into ${r.pieces} wagon loads`:''}</div>
         </div>
-        <button class="btn secondary small" ${r.group?`data-repeatgroup="${r.group}"`:`data-repeatload="${l.id}"`} data-repeatdate="${prevFc.date}">Copy to Today &rarr;</button>
+        <button class="btn secondary small" ${r.group?`data-repeatgroup="${r.group}"`:`data-repeatload="${l.id}"`} data-repeatdate="${prevFc.date}">Copy to ${currentDate===todayStr()?'Today':escapeHtml(displayDate(currentDate))} &rarr;</button>
       </div>`;
     }).join('')}
   </div>` : '';
@@ -1479,6 +1479,21 @@ function renderFdCard(fd, readOnly){
   </div>`;
 }
 
+// Past day only: copy this load straight onto TODAY's call (not the day after
+// the one you're looking at). For loads fed every other day / 3x a week,
+// pull up the last day it was fed and copy from there. A split call shows
+// the button once, on its first piece, and copies over as one rejoined load.
+function copyToTodayHtml(load, fc, pos){
+  const today = todayStr();
+  if(!fc || fc.date>=today) return '';
+  if(pos && pos.n!==1) return '';
+  const key = pos ? load.splitGroup : load.id;
+  const todayFc = state.feedCalls.find(f=>f.date===today);
+  const already = todayFc && todayFc.loads.some(l=>l.copiedFrom && l.copiedFrom.date===fc.date && l.copiedFrom.key===key);
+  if(already) return `<div class="muted" style="margin-top:8px">&#10003; Copied to today${pos?' (all '+pos.of+' wagon loads)':''}</div>`;
+  const attr = pos ? `data-copytodaygroup="${load.splitGroup}"` : `data-copytodayload="${load.id}"`;
+  return `<button class="btn block" style="margin-top:8px" ${attr} data-copyfrom="${fc.date}">Copy to Today${pos?' (all '+pos.of+' wagon loads)':''} &rarr;</button>`;
+}
 function renderLoadCard(load, fc){
   const ration = rationById(load.rationId);
   const totalHead = (load.pens||[]).reduce((s,p)=>s+(p.headCount||0),0);
@@ -1501,6 +1516,7 @@ function renderLoadCard(load, fc){
       <span class="badge ${badgeClass}">${statusLabel}</span>
     </div>
     ${capacityWarningHtml(load, 'data-splitload')}
+    ${copyToTodayHtml(load, fc, pos)}
     <button class="btn secondary block" style="margin-top:8px" data-openload="${load.id}">${load.status==='done'?'Review Load':'Enter Load →'}</button>
   </div>`;
 }
@@ -1522,6 +1538,20 @@ function wireTabEvents(){
       const prevFc = state.feedCalls.find(f=>f.date===sourceDate);
       const grp = prevFc ? prevFc.loads.filter(l=>l.splitGroup===e.currentTarget.dataset.repeatgroup) : [];
       if(grp.length) openRepeatLoadSheet(mergeSplitGroup(grp), sourceDate, e.currentTarget.dataset.repeatgroup);
+    }));
+    document.querySelectorAll('[data-copytodayload]').forEach(b=>b.addEventListener('click', e=>{
+      e.stopPropagation();
+      const sourceDate = e.currentTarget.dataset.copyfrom;
+      const srcFc = state.feedCalls.find(f=>f.date===sourceDate);
+      const sourceLoad = srcFc && srcFc.loads.find(l=>l.id===e.currentTarget.dataset.copytodayload);
+      if(sourceLoad) openRepeatLoadSheet(sourceLoad, sourceDate, sourceLoad.id, todayStr());
+    }));
+    document.querySelectorAll('[data-copytodaygroup]').forEach(b=>b.addEventListener('click', e=>{
+      e.stopPropagation();
+      const sourceDate = e.currentTarget.dataset.copyfrom;
+      const srcFc = state.feedCalls.find(f=>f.date===sourceDate);
+      const grp = srcFc ? srcFc.loads.filter(l=>l.splitGroup===e.currentTarget.dataset.copytodaygroup) : [];
+      if(grp.length) openRepeatLoadSheet(mergeSplitGroup(grp), sourceDate, e.currentTarget.dataset.copytodaygroup, todayStr());
     }));
     document.querySelectorAll('[data-splitload]').forEach(b=>b.addEventListener('click', e=>{
       e.stopPropagation();
@@ -1906,7 +1936,8 @@ function findPreviousFeedCall(beforeDate){
   priors.sort((a,b)=> b.date.localeCompare(a.date));
   return priors[0];
 }
-function openRepeatLoadSheet(sourceLoad, sourceDate, sourceKey){
+function openRepeatLoadSheet(sourceLoad, sourceDate, sourceKey, targetDate){
+  const toDate = targetDate || currentDate;
   const initialPens = (sourceLoad.pens||[]).map(p=>{
     if(p.rosterId){
       const rp = state.pens.find(x=>x.id===p.rosterId);
@@ -1928,15 +1959,15 @@ function openRepeatLoadSheet(sourceLoad, sourceDate, sourceKey){
     };
   });
   openPensSheet({
-    title: `Repeat Load from ${displayDate(sourceDate)}`,
+    title: toDate===currentDate ? `Repeat Load from ${displayDate(sourceDate)}` : `Copy ${displayDate(sourceDate)} Load to Today`,
     confirmLabel: 'Add Load',
-    forDate: currentDate,
+    forDate: toDate,
     initialRationId: sourceLoad.rationId,
     initialStartWeight: 0,
     initialPens,
     onSave(rationId, startWeight, pens){
-      const fc = getOrCreateFeedCall(currentDate);
-      const load = {id:uid(), date:currentDate, rationId, startingWeight:startWeight, pens, entries:[], status:'pending',
+      const fc = getOrCreateFeedCall(toDate);
+      const load = {id:uid(), date:toDate, rationId, startingWeight:startWeight, pens, entries:[], status:'pending',
         copiedFrom: {date: sourceDate, key: sourceKey}};
       buildTargets(load);
       fc.loads.push(load);
@@ -1945,6 +1976,8 @@ function openRepeatLoadSheet(sourceLoad, sourceDate, sourceKey){
       showToast(loadOverCapacity(load)
         ? `Over wagon capacity (${fmt(load.totalTargetLbs)} lb) -- tap Split on the load`
         : (pens.length>1 ? `Load added (${pens.length} pens combined)` : 'Load added'));
+      // copied from a past day onto today: jump to today so you see where it landed
+      if(toDate!==currentDate) currentDate = toDate;
       render();
     }
   });
